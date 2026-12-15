@@ -270,15 +270,6 @@ pub(super) async fn handle_responses(
             }
         }
     };
-    if chat
-        .get("choices")
-        .and_then(Value::as_array)
-        .is_some_and(|choices| choices.len() > 1)
-    {
-        state
-            .logger
-            .log("warn", "responses.compat.multiple_choices kept=first");
-    }
     match chat_to_responses(&chat, &model, &shape) {
         Ok(response) => with_request_id(Json(response).into_response(), &request_id),
         Err(error) => error_response_with_id(
