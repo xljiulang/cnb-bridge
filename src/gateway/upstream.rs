@@ -1,6 +1,9 @@
 use super::*;
 
 const UPSTREAM_ERROR_BODY_LIMIT: usize = 64 * 1024;
+const UPSTREAM_MAX_ATTEMPTS: usize = 3;
+const UPSTREAM_RETRY_DELAYS: [Duration; UPSTREAM_MAX_ATTEMPTS - 1] =
+    [Duration::from_millis(500), Duration::from_secs(1)];
 
 pub(super) enum UpstreamBodyError {
     TooLarge,
@@ -109,7 +112,9 @@ pub(super) async fn send_chat_request(
     body: Bytes,
 ) -> Result<UpstreamExchange, Response<Body>> {
     let mut last_error = None;
-    for attempt in 0..2 {
+    let mut transport_retry_used = false;
+    let mut status_retry_index = 0usize;
+    for attempt in 1..=UPSTREAM_MAX_ATTEMPTS {
         let port = ensure_upstream_port(state).await?;
         let mut request_target = "/chat/completions".to_string();
         if let Some(query) = uri.query() {
@@ -127,6 +132,23 @@ pub(super) async fn send_chat_request(
             .body(body.clone());
         match request.send().await {
             Ok(response) => {
+                if is_retryable_upstream_status(response.status())
+                    && attempt < UPSTREAM_MAX_ATTEMPTS
+                {
+                    let delay = upstream_retry_delay(status_retry_index);
+                    status_retry_index += 1;
+                    state.logger.log(
+                        "warn",
+                        format!(
+                            "gateway.upstream_retry attempt={attempt}/{UPSTREAM_MAX_ATTEMPTS} status={} delay_ms={}",
+                            response.status().as_u16(),
+                            delay.as_millis()
+                        ),
+                    );
+                    drop(response);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
                 return Ok(UpstreamExchange {
                     response,
                     request_headers,
@@ -134,20 +156,25 @@ pub(super) async fn send_chat_request(
                     request_target,
                     started,
                     started_at,
-                })
+                });
             }
             Err(error) => {
                 let detail = crate::net::format_error_chain(&error);
                 last_error = Some(detail.clone());
-                if attempt == 0 && state.upstream_override.is_none() {
-                    state
-                        .bridge
-                        .invalidate_tunnel(
-                            port,
-                            format!("本地 Gateway 到 Agent 连接失败，正在重建隧道: {detail}"),
-                        )
-                        .await;
+                if !transport_retry_used && attempt < UPSTREAM_MAX_ATTEMPTS {
+                    transport_retry_used = true;
+                    if state.upstream_override.is_none() {
+                        state
+                            .bridge
+                            .invalidate_tunnel(
+                                port,
+                                format!("本地 Gateway 到 Agent 连接失败，正在重建隧道: {detail}"),
+                            )
+                            .await;
+                    }
+                    continue;
                 }
+                break;
             }
         }
     }
@@ -156,6 +183,21 @@ pub(super) async fn send_chat_request(
         "upstream_network_error",
         last_error.unwrap_or_else(|| "could not reach upstream".to_string()),
     ))
+}
+
+fn is_retryable_upstream_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504)
+}
+
+pub(super) fn upstream_retry_delay(retry_index: usize) -> Duration {
+    UPSTREAM_RETRY_DELAYS
+        .get(retry_index)
+        .copied()
+        .unwrap_or_else(|| {
+            *UPSTREAM_RETRY_DELAYS
+                .last()
+                .expect("at least one retry delay")
+        })
 }
 
 pub(super) fn forwarded_request_headers(

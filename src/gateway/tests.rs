@@ -2771,6 +2771,528 @@ async fn upstream_errors_are_recorded_as_raw_http_messages() {
 }
 
 #[tokio::test]
+async fn chat_streaming_retries_502_with_the_same_request() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let captured = Arc::new(Mutex::new(Vec::<(HeaderMap, Bytes)>::new()));
+    let calls_for_upstream = Arc::clone(&calls);
+    let captured_for_upstream = Arc::clone(&captured);
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let calls = Arc::clone(&calls_for_upstream);
+            let captured = Arc::clone(&captured_for_upstream);
+            async move {
+                captured.lock().unwrap().push((headers, body));
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "error": {
+                                "message": "upstream error: upstream connect timeout",
+                                "type": "upstream_error"
+                            }
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, bridge, gateway) = test_gateway_with_upstream(port).await;
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            gateway.port()
+        ))
+        .bearer_auth("client-token")
+        .json(&json!({
+            "model": "hy4-flash",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert!(response
+        .text()
+        .await
+        .unwrap()
+        .contains("\"content\":\"ok\""));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    {
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].1, captured[1].1);
+        assert_eq!(
+            captured[0].0.get(header::AUTHORIZATION),
+            captured[1].0.get(header::AUTHORIZATION)
+        );
+    }
+    let logs = bridge
+        .logger_handle()
+        .recent(20)
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(logs.contains("gateway.upstream_retry attempt=1/3 status=502 delay_ms=500"));
+
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn responses_nonstream_retries_503_then_returns_json() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_upstream = Arc::clone(&calls);
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_for_upstream);
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": {"message": "temporarily unavailable"}})),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, _bridge, gateway) = test_gateway_with_upstream(port).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/responses", gateway.port()))
+        .json(&json!({
+            "model": "model",
+            "input": "hello",
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let payload: Value = response.json().await.unwrap();
+    assert_eq!(payload["output"][0]["content"][0]["text"], "recovered");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn chat_nonstream_retries_504_then_aggregates_sse() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_upstream = Arc::clone(&calls);
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_for_upstream);
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        Json(json!({"error": {"message": "upstream timeout"}})),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, _bridge, gateway) = test_gateway_with_upstream(port).await;
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            gateway.port()
+        ))
+        .json(&json!({
+            "model": "hy4-flash",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let payload: Value = response.json().await.unwrap();
+    assert_eq!(payload["choices"][0]["message"]["content"], "recovered");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn chat_stops_after_three_retryable_upstream_responses() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_upstream = Arc::clone(&calls);
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_for_upstream);
+            async move {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    StatusCode::BAD_GATEWAY,
+                    [(header::RETRY_AFTER, "7")],
+                    Json(json!({
+                        "error": {"message": format!("attempt-{attempt}")}
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, bridge, gateway) = test_gateway_with_upstream(port).await;
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            gateway.port()
+        ))
+        .json(&json!({
+            "model": "hy4-flash",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("7")
+    );
+    let payload: Value = response.json().await.unwrap();
+    assert_eq!(payload["error"]["message"], "attempt-3");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let logs = bridge
+        .logger_handle()
+        .recent(20)
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect::<Vec<_>>();
+    assert!(logs.iter().any(|message| {
+        message == "gateway.upstream_retry attempt=1/3 status=502 delay_ms=500"
+    }));
+    assert!(logs.iter().any(|message| {
+        message == "gateway.upstream_retry attempt=2/3 status=502 delay_ms=1000"
+    }));
+
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn chat_does_not_retry_non_retryable_upstream_statuses() {
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::NOT_IMPLEMENTED,
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_upstream = Arc::clone(&calls);
+        let upstream = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let calls = Arc::clone(&calls_for_upstream);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    (status, Json(json!({"error": {"message": "not retryable"}}))).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let (_temp, _bridge, gateway) = test_gateway_with_upstream(port).await;
+
+        let response = reqwest::Client::new()
+            .post(format!(
+                "http://127.0.0.1:{}/v1/chat/completions",
+                gateway.port()
+            ))
+            .json(&json!({
+                "model": "hy4-flash",
+                "messages": [{ "role": "user", "content": "hello" }],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status().as_u16(), status.as_u16());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "status {status} must not be retried"
+        );
+        gateway.stop().await;
+        upstream_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn responses_does_not_replay_after_successful_sse_has_started() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_upstream = Arc::clone(&calls);
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_for_upstream);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let first = futures_util::stream::once(async {
+                    Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                    ))
+                });
+                let second = futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(std::io::Error::other("stream interrupted"))
+                });
+                let mut response = Response::new(Body::from_stream(first.chain(second)));
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                response
+            }
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, _bridge, gateway) = test_gateway_with_upstream(port).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/responses", gateway.port()))
+        .json(&json!({
+            "model": "model",
+            "input": "hello",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+
+    assert!(
+        status == reqwest::StatusCode::OK || status == reqwest::StatusCode::BAD_GATEWAY,
+        "existing stream-start error handling must remain unchanged"
+    );
+    if status == reqwest::StatusCode::OK {
+        assert!(body.contains("event: response.created"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn responses_streaming_retries_503_before_forwarding_sse() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_upstream = Arc::clone(&calls);
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_for_upstream);
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": {"message": "temporarily unavailable"}})),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, _bridge, gateway) = test_gateway_with_upstream(port).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/responses", gateway.port()))
+        .json(&json!({
+            "model": "model",
+            "input": "hello",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("event: response.output_text.delta"));
+    assert!(body.contains("\"delta\":\"recovered\""));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn status_retry_and_transport_retry_share_the_three_attempt_limit() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        for attempt in 1..=3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(read_http_request(&mut stream).await);
+            if attempt == 1 {
+                let body = r#"{"error":{"message":"temporary"}}"#;
+                let response = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            } else if attempt == 2 {
+                drop(stream);
+            } else {
+                let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let (_temp, _bridge, gateway) = test_gateway_with_upstream(port).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/responses", gateway.port()))
+        .json(&json!({
+            "model": "model",
+            "input": "hello",
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let payload: Value = response.json().await.unwrap();
+    assert_eq!(payload["output"][0]["content"][0]["text"], "recovered");
+    upstream_task.await.unwrap();
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn client_disconnect_during_retry_backoff_stops_further_attempts() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let first_response = Arc::new(tokio::sync::Notify::new());
+    let calls_for_upstream = Arc::clone(&calls);
+    let first_response_for_upstream = Arc::clone(&first_response);
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_for_upstream);
+            let first_response = Arc::clone(&first_response_for_upstream);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                first_response.notify_one();
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"error": {"message": "temporary"}})),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, _bridge, gateway) = test_gateway_with_upstream(port).await;
+    let body =
+        r#"{"model":"hy4-flash","messages":[{"role":"user","content":"hello"}],"stream":true}"#;
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        gateway.port(),
+        body.len()
+    );
+    let mut client = TcpStream::connect(("127.0.0.1", gateway.port()))
+        .await
+        .unwrap();
+    client.write_all(request.as_bytes()).await.unwrap();
+    first_response.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(client);
+
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
 async fn prompt_gate_applies_profiles_fixed_ua_and_reports_11128_misses() {
     let captured = Arc::new(Mutex::new(None::<(HeaderMap, Value)>));
     let calls = Arc::new(AtomicUsize::new(0));
