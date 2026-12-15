@@ -3562,6 +3562,38 @@ async fn responses_stream_omits_whitespace_only_reasoning() {
 }
 
 #[tokio::test]
+async fn responses_stream_ignores_empty_legacy_function_call_placeholder() {
+    let (_temp, gateway, upstream_task) = gateway_with_static_responses_stream(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"planned\",",
+        "\"reasoning_content\":\"\",\"function_call\":{\"name\":\"\",\"arguments\":\"\"},",
+        "\"tool_calls\":[]},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    ))
+    .await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/responses", gateway.port()))
+        .json(&json!({
+            "model": "model",
+            "input": "hello",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("event: response.completed"));
+    assert!(body.contains("\"delta\":\"planned\""));
+    assert!(!body.contains("event: response.failed"));
+    assert!(!body.contains("function_call"));
+
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
 async fn responses_stream_keeps_reasoning_per_tool_turn() {
     let (_temp, gateway, upstream_task) = gateway_with_static_responses_stream(
         "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first\"},\"finish_reason\":null}]}\n\n\
