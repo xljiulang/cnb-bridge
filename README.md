@@ -109,13 +109,22 @@ iscc installer\cnb-bridge.iss
 
 仓库内固定包含安装包所需的 `installer\runtime\vcruntime140.dll`、`installer\languages\ChineseSimplified.isl` 和 `installer\assets\cnb-bridge.ico`。本地与 CI 打包都不依赖系统 Inno Setup 语言目录，安装器、快捷方式和卸载信息统一使用项目图标。新安装默认创建桌面快捷方式。
 
-## GitHub Actions 手动打包
+## GitHub Actions 发布
 
-在 GitHub Actions 中打开 `Package Windows Installer` 工作流并点击 `Run workflow`。工作流会执行前端与 Rust 测试、构建 release 客户端、编译简体中文 Inno Setup 安装包，并验证安装目录包含 `cnb-bridge.exe`、`vcruntime140.dll` 和 `app.ico`。
+正式版本通过推送版本标签发布。先确认应用版本统一为 `1.0.0`，再在 `main` 最新提交上创建并推送标签：
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+标签必须符合 `v<major>.<minor>.<patch>`、与版本文件一致，并且指向 `main` 历史中的提交。`Package Windows Installer` 工作流会自动运行前端与 Rust 测试、严格 clippy、release 构建，编译简体中文 Inno Setup 安装包，验证静默安装，再创建或更新 `CNB Bridge v1.0.0` GitHub Release。
+
+在 GitHub Actions 中手动运行 `Package Windows Installer` 只生成并保留 Actions Artifact，不创建 GitHub Release，适合发布前预览安装包。
 
 安装和升级前会通过 `--shutdown-for-update` 优雅停止正在运行的客户端，替换完成后保持关闭；完成页可通过默认不勾选的“运行cnb-bridge”立即启动。升级时会为已有开机启动注册项补充 `--autostart` 参数，卸载前也会停止客户端并清理开机启动注册项。安装器不再检测 WebView2，也不会显示语言选择，只使用项目内简体中文。
 
-成功后可下载名为 `cnb-bridge-v<version>-windows-x64-setup` 的 Artifact，其中只包含 `cnb-bridge-v<version>-windows-x64-setup.exe`。
+正式发布后可从 GitHub Release 下载 `cnb-bridge-v<version>-windows-x64-setup.exe`。手动运行时，相同文件会作为名为 `cnb-bridge-v<version>-windows-x64-setup` 的 Actions Artifact 提供。
 
 如果 CMake 只随 Visual Studio 安装，构建前把它加入 PATH：
 

@@ -1,10 +1,17 @@
 name: Package Windows Installer
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: windows-installer-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,21 +22,45 @@ jobs:
     name: Build Windows installer
     runs-on: windows-latest
     timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Read package version
+      - name: Verify versions and release tag
         id: version
         shell: pwsh
         run: |
-          $cargo = Get-Content -LiteralPath "Cargo.toml" -Raw
-          $match = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')
-          if (-not $match.Success) {
-            throw "Cargo.toml package version was not found"
+          $arguments = @("-NoProfile", "-File", "scripts/check-version.ps1")
+          if ($env:GITHUB_EVENT_NAME -eq "push") {
+            $arguments += @("-ReleaseTag", $env:GITHUB_REF_NAME)
           }
-          "version=$($match.Groups[1].Value)" >> $env:GITHUB_OUTPUT
+          $output = & pwsh @arguments
+          if ($LASTEXITCODE -ne 0) {
+            throw "Application version verification failed"
+          }
+          $version = ($output | Select-Object -Last 1).Trim()
+          if (-not $version) {
+            throw "check-version.ps1 did not return an application version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Verify tag commit is on main
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to fetch the main branch for release validation"
+          }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release tag $env:GITHUB_REF_NAME does not point to a commit on main"
+          }
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -165,10 +196,6 @@ jobs:
 
       - name: Test agent template
         run: node --test tests/agent.test.mjs
-
-      - name: Verify application versions
-        shell: pwsh
-        run: pwsh -File scripts/check-version.ps1
 
       - name: Build frontend
         run: npm --prefix ui run build
@@ -328,3 +355,60 @@ jobs:
           name: cnb-bridge-v${{ steps.version.outputs.version }}-windows-x64-setup
           path: installer/output/cnb-bridge-v${{ steps.version.outputs.version }}-windows-x64-setup.exe
           if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+
+    steps:
+      - name: Download verified installer
+        uses: actions/download-artifact@v4
+        with:
+          name: cnb-bridge-v${{ needs.package.outputs.version }}-windows-x64-setup
+          path: release-assets
+
+      - name: Create or update release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $assetName = "cnb-bridge-v$env:RELEASE_VERSION-windows-x64-setup.exe"
+          $assets = @(
+            Get-ChildItem -LiteralPath "release-assets" -Filter $assetName -File -Recurse
+          )
+          if ($assets.Count -ne 1) {
+            throw "Expected exactly one verified installer named $assetName, found $($assets.Count)"
+          }
+          if ($env:RELEASE_TAG -ne "v$env:RELEASE_VERSION") {
+            throw "Release tag $env:RELEASE_TAG does not match version $env:RELEASE_VERSION"
+          }
+
+          $assetPath = $assets[0].FullName
+          & gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json databaseId *> $null
+          if ($LASTEXITCODE -eq 0) {
+            & gh release upload $env:RELEASE_TAG $assetPath --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to replace release asset $assetName"
+            }
+            return
+          }
+
+          & gh release create `
+            $env:RELEASE_TAG `
+            $assetPath `
+            --repo $env:GITHUB_REPOSITORY `
+            --title "CNB Bridge $env:RELEASE_TAG" `
+            --generate-notes `
+            --verify-tag
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create release $env:RELEASE_TAG"
+          }
