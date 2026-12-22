@@ -3709,6 +3709,10 @@ async fn responses_logs_ignored_input_features() {
         logged.contains("tools.ignored:web_search"),
         "missing tool detail: {logged}"
     );
+    assert!(
+        logged.contains("responses.compat.diagnostics") && logged.contains("disposition=Degraded"),
+        "missing structured diagnostic: {logged}"
+    );
     gateway.stop().await;
     upstream_task.abort();
 }

@@ -85,6 +85,25 @@ pub(super) async fn handle_responses(
             ),
         );
     }
+    if !prepared.diagnostics().is_empty() {
+        let details = prepared
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| {
+                format!(
+                    "feature={} disposition={:?} blocking={} reason={}",
+                    diagnostic.feature,
+                    diagnostic.disposition,
+                    diagnostic.blocking,
+                    diagnostic.reason
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        state
+            .logger
+            .log("warn", format!("responses.compat.diagnostics {details}"));
+    }
     let shape = prepared.shape().clone();
     let mut chat = prepared.into_chat();
     let mut gate_report = normalize_chat(&mut chat, &headers);
