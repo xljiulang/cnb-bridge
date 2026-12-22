@@ -105,6 +105,15 @@ cargo build --release -p cnb-bridge-desktop --features custom-protocol
 iscc installer\cnb-bridge.iss
 ```
 
+开发翻译库联动功能时，不需要修改`Cargo.toml`中的Git标签依赖。仓库提供只作用于本次Cargo调用的本地路径覆盖：
+
+```powershell
+pwsh -File scripts/cargo-local-compat.ps1 test --workspace
+pwsh -File scripts/cargo-local-compat.ps1 clippy --workspace --all-targets -- -D warnings
+```
+
+脚本默认把依赖临时指向同级目录`..\openai-compat`，也可以用`-LibraryPath`指定其他位置。它会自动附加`--locked`，不会创建`.cargo\config.toml`，也不会修改`Cargo.toml`或`Cargo.lock`。提交代码前仍需在翻译库发布新标签，再把主项目的Git标签依赖和锁文件更新到该标签；普通Cargo命令和CI始终验证正式标签。
+
 `cargo build` 不会执行 `tauri.conf.json` 中的 `beforeBuildCommand`，因此直接编译 Tauri 客户端会内嵌现有的 `ui/dist`。本地调试请使用 `scripts/build-debug.ps1`；它固定先执行前端类型检查和 Vite 构建，再执行 Rust debug 编译，避免运行到旧版界面。
 
 仓库内固定包含安装包所需的 `installer\runtime\vcruntime140.dll`、`installer\languages\ChineseSimplified.isl` 和 `installer\assets\cnb-bridge.ico`。本地与 CI 打包都不依赖系统 Inno Setup 语言目录，安装器、快捷方式和卸载信息统一使用项目图标。新安装默认创建桌面快捷方式。
