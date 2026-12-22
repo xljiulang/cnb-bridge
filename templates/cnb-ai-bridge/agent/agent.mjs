@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 
 const DEFAULT_PORT = 11233;
 const DEFAULT_AI_BASE = "https://api.cnb.cool";
-export const AGENT_VERSION = "1.0.1";
+export const AGENT_VERSION = "1.0.2";
 
 const HOP_BY_HOP = new Set([
   "connection",
