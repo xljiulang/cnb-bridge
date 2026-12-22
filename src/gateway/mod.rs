@@ -14,7 +14,8 @@ use axum::routing::{get, post};
 use axum::Router;
 use futures_util::StreamExt;
 use openai_compat::responses::{
-    chat_to_responses, prepare_responses, ResponsesStream, ToolShape, TranslationOptions,
+    chat_to_responses, prepare_responses, FeatureDisposition, ResponsesStream, ToolShape,
+    TranslationOptions,
 };
 use serde::Serialize;
 use serde_json::{json, Value};

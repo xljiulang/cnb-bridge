@@ -66,29 +66,14 @@ pub(super) async fn handle_responses(
             )
         }
     };
-    if !prepared.unsupported().is_empty() {
-        state.logger.log(
-            "warn",
-            format!(
-                "responses.compat.unsupported features={}",
-                prepared.unsupported().join(",")
-            ),
-        );
-    }
-    if !prepared.ignored().is_empty() {
-        state.logger.log(
-            "warn",
-            format!(
-                "responses.compat.ignored count={} details={}",
-                prepared.ignored().len(),
-                prepared.ignored().join(",")
-            ),
-        );
-    }
-    if !prepared.diagnostics().is_empty() {
-        let details = prepared
-            .diagnostics()
-            .iter()
+    let degraded = prepared
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.disposition == FeatureDisposition::Degraded)
+        .collect::<Vec<_>>();
+    if !degraded.is_empty() {
+        let details = degraded
+            .into_iter()
             .map(|diagnostic| {
                 format!(
                     "feature={} disposition={:?} blocking={} reason={}",

@@ -3690,28 +3690,80 @@ async fn responses_logs_ignored_input_features() {
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
 
-    let logged = bridge
+    let messages = bridge
         .logger_handle()
         .recent(20)
-        .iter()
+        .into_iter()
         .map(|entry| entry.message.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect::<Vec<_>>();
+    let diagnostics = messages
+        .iter()
+        .filter(|message| message.starts_with("responses.compat.diagnostics"))
+        .collect::<Vec<_>>();
+    assert_eq!(diagnostics.len(), 1, "messages: {messages:?}");
+    let logged = diagnostics[0];
     assert!(
-        logged.contains("responses.compat.ignored"),
-        "missing ignored log: {logged}"
+        logged.contains("feature=hosted:web_search_call")
+            && logged.contains("disposition=Degraded"),
+        "missing degraded item: {logged}"
     );
     assert!(
-        logged.contains("input.item_degraded:web_search_call"),
-        "missing detail: {logged}"
+        !logged.contains("feature=hosted:web_search disposition")
+            && !logged.contains("disposition=Ignored"),
+        "ignored feature should not be included in warning: {logged}"
     );
-    assert!(
-        logged.contains("tools.ignored:web_search"),
-        "missing tool detail: {logged}"
+    assert!(messages
+        .iter()
+        .all(|message| !message.starts_with("responses.compat.ignored")
+            && !message.starts_with("responses.compat.unsupported")));
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn responses_ignored_fields_do_not_create_warning_noise() {
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+                .into_response()
+        }),
     );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, bridge, gateway) = test_gateway_with_upstream(upstream_port).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/responses", gateway.port()))
+        .json(&json!({
+            "model": "model",
+            "input": "hello",
+            "store": false,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let messages = bridge
+        .logger_handle()
+        .recent(20)
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect::<Vec<_>>();
     assert!(
-        logged.contains("responses.compat.diagnostics") && logged.contains("disposition=Degraded"),
-        "missing structured diagnostic: {logged}"
+        messages
+            .iter()
+            .all(|message| !message.starts_with("responses.compat.")),
+        "ignored fields generated compatibility logs: {messages:?}"
     );
     gateway.stop().await;
     upstream_task.abort();
