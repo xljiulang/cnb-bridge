@@ -18,9 +18,16 @@ try {
     }
 
     Write-Host "Building the debug desktop client..."
-    cargo build -p cnb-bridge-desktop --features custom-protocol
-    if ($LASTEXITCODE -ne 0) {
-        throw "Debug build failed with exit code $LASTEXITCODE."
+    $previousIncremental = $env:CARGO_INCREMENTAL
+    try {
+        $env:CARGO_INCREMENTAL = "0"
+        cargo build -p cnb-bridge-desktop --features custom-protocol
+        if ($LASTEXITCODE -ne 0) {
+            throw "Debug build failed with exit code $LASTEXITCODE."
+        }
+    }
+    finally {
+        $env:CARGO_INCREMENTAL = $previousIncremental
     }
 
     $executable = Join-Path $repoRoot "target\debug\cnb-bridge.exe"
