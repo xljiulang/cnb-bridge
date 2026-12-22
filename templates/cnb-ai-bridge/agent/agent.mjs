@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 
 const DEFAULT_PORT = 11233;
 const DEFAULT_AI_BASE = "https://api.cnb.cool";
+export const AGENT_VERSION = "1.0.1";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -62,7 +63,7 @@ export function createAgentServer(options = {}) {
       }
       sendJson(res, 200, {
         status: "ok",
-        version: "1.0.1",
+        version: AGENT_VERSION,
         uptime: Math.round(process.uptime()),
       });
       return;

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
-import { createAgentServer } from "../templates/cnb-ai-bridge/agent/agent.mjs";
+import {
+  AGENT_VERSION,
+  createAgentServer,
+} from "../templates/cnb-ai-bridge/agent/agent.mjs";
 
 function listen(server) {
   return new Promise((resolve) => {
@@ -35,7 +38,7 @@ test("serves only the health endpoint without workspace credentials", async () =
     assert.equal(response.status, 200);
     const payload = await response.json();
     assert.equal(payload.status, "ok");
-    assert.equal(payload.version, "1.0.0");
+    assert.equal(payload.version, AGENT_VERSION);
     assert.equal(typeof payload.uptime, "number");
   } finally {
     await close(server);

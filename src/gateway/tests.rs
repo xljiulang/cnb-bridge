@@ -3401,7 +3401,10 @@ async fn prompt_gate_applies_profiles_fixed_ua_and_reports_11128_misses() {
     let summary = store.list(1).unwrap().remove(0);
     let (request_path, _) = store.record_paths(&summary.id).unwrap();
     let request = std::fs::read_to_string(request_path).unwrap();
-    assert!(request.contains("user-agent: WorkBuddy/1.0.0"));
+    assert!(request.contains(&format!(
+        "user-agent: {}",
+        crate::prompt_gate::WORKBUDDY_USER_AGENT
+    )));
     let logs = bridge
         .logger_handle()
         .recent(20)

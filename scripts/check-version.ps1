@@ -62,8 +62,8 @@ Assert-Version "installer/cnb-bridge.iss" $installerVersion $version
 
 $agentVersion = Read-VersionMatch `
   -Path "templates/cnb-ai-bridge/agent/agent.mjs" `
-  -Pattern '(?s)route === "/healthz".*?version:\s*"([^"]+)"' `
-  -Description "Template agent health version"
+  -Pattern '(?m)^export const AGENT_VERSION\s*=\s*"([^"]+)";' `
+  -Description "Template agent version"
 Assert-Version "templates/cnb-ai-bridge/agent/agent.mjs" $agentVersion $version
 
 if ($ReleaseTag) {
