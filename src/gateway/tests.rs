@@ -4,6 +4,8 @@ use crate::logging::Logger;
 use crate::settings::SettingsStore;
 use crate::ssh_key::SshKeyStore;
 use axum::routing::post;
+use openai_compat::responses::{ChatEventNormalizer, ToolShape, TranslationEvent};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -20,6 +22,32 @@ fn gateway_config_uses_request_driven_defaults() {
     assert_eq!(config.upstream_connect_timeout, Duration::from_secs(5));
     assert_eq!(config.upstream_read_timeout, Duration::from_secs(60));
     assert_eq!(config.non_stream_timeout, Duration::from_secs(120));
+}
+
+#[test]
+fn gateway_uses_shared_responses_translation_events() {
+    let mut normalizer = ChatEventNormalizer::new(
+        "resp_gateway_events".into(),
+        "model".into(),
+        ToolShape::default(),
+    );
+    let mut events = normalizer.push(&json!({
+        "id": "chatcmpl-gateway-events",
+        "model": "model",
+        "choices": [{
+            "index": 0,
+            "delta": { "content": "hello" },
+            "finish_reason": "stop"
+        }]
+    }));
+    events.extend(normalizer.finish());
+
+    assert!(events.iter().any(
+        |event| matches!(event, TranslationEvent::TextDelta { delta, .. } if delta == "hello")
+    ));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, TranslationEvent::ResponseCompleted { .. })));
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> bool {
