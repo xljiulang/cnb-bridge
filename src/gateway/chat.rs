@@ -113,8 +113,8 @@ pub(super) struct AggregateHttpError {
     pub(super) retryable: bool,
 }
 
-impl From<openai_compat::ChatError> for AggregateHttpError {
-    fn from(error: openai_compat::ChatError) -> Self {
+impl From<openai_compat::error::CompatError> for AggregateHttpError {
+    fn from(error: openai_compat::error::CompatError) -> Self {
         let status = match error.code() {
             "context_length_exceeded" => StatusCode::BAD_REQUEST,
             "upstream_rate_limited" => StatusCode::TOO_MANY_REQUESTS,

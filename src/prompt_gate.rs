@@ -61,7 +61,7 @@ impl GateReport {
     }
 
     pub(crate) fn record_developer_roles(&mut self, count: usize) {
-        self.record_hit(openai_compat::chat::ROLE_RULE_ID, count);
+        self.record_hit(openai_compat::roles::ROLE_RULE_ID, count);
     }
 }
 
@@ -372,7 +372,7 @@ mod tests {
         });
         let headers = headers_with_user_agent(HARNESS_USER_AGENT);
 
-        openai_compat::chat::normalize_roles(&mut body);
+        openai_compat::roles::normalize_roles(&mut body);
         normalize_chat(&mut body, &headers);
 
         assert_eq!(
@@ -414,13 +414,13 @@ mod tests {
         });
         let headers = HeaderMap::new();
 
-        openai_compat::chat::normalize_roles(&mut body);
+        openai_compat::roles::normalize_roles(&mut body);
         let report = normalize_chat(&mut body, &headers);
 
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][1]["role"], "user");
         assert_eq!(body["messages"][2]["role"], "System");
-        assert_eq!(report.hit_count(openai_compat::chat::ROLE_RULE_ID), 0);
+        assert_eq!(report.hit_count(openai_compat::roles::ROLE_RULE_ID), 0);
     }
 
     #[test]
@@ -536,13 +536,13 @@ mod tests {
             }]
         });
 
-        openai_compat::chat::normalize_roles(&mut body);
+        openai_compat::roles::normalize_roles(&mut body);
         let report = normalize_chat(&mut body, &headers);
 
         assert!(report.profile_order().is_empty());
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][0]["content"], "DeepSeek Harness");
-        assert_eq!(report.hit_count(openai_compat::chat::ROLE_RULE_ID), 0);
+        assert_eq!(report.hit_count(openai_compat::roles::ROLE_RULE_ID), 0);
     }
 
     #[test]

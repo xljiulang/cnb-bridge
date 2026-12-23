@@ -3573,8 +3573,8 @@ dependencies = [
 
 [[package]]
 name = "openai-compat"
-version = "0.4.2"
-source = "git+https://github.com/xljiulang/openai-compat.git?tag=v0.4.2#633188852a12f998b757d16da1620c7c286f3623"
+version = "0.5.2"
+source = "git+https://github.com/xljiulang/openai-compat.git?tag=v0.5.2#aba9dd630c9cb7528fcef91e06200ab078a3896e"
 dependencies = [
  "bytes",
  "serde",
