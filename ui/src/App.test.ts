@@ -1142,6 +1142,7 @@ describe("App shell", () => {
   });
 
   it("shows newest runtime logs first while preserving HTTP record order", async () => {
+    const calls: { command: string; args: unknown }[] = [];
     const runtimeLogs = [
       { time: "2026-11-18 10:00:00", level: "info", message: "oldest info" },
       { time: "2026-11-18 10:00:01", level: "error", message: "old error" },
@@ -1182,7 +1183,8 @@ describe("App shell", () => {
     ];
     mockWindows("main");
     mockIPC(
-      (command) => {
+      (command, args) => {
+        calls.push({ command, args });
         switch (command) {
           case "get_snapshot":
             return snapshot;
@@ -1235,6 +1237,22 @@ describe("App shell", () => {
       expect.stringContaining("/v1/responses"),
       expect.stringContaining("/v1/chat/completions"),
     ]);
+    const rows = wrapper.findAll(".http-log-row");
+    expect(rows[0].find(".lucide-file-search").exists()).toBe(true);
+    expect(rows[0].find(".lucide-folder-open").exists()).toBe(false);
+    expect(rows[0].attributes("title")).toBe("在文件夹中定位 trace.json");
+    expect(rows[0].attributes("aria-label")).toContain("在文件夹中定位 trace.json");
+    expect(
+      wrapper
+        .find(".log-actions > .ghost")
+        .find(".lucide-folder-open")
+        .exists(),
+    ).toBe(true);
+    await rows[0].trigger("click");
+    await flushPromises();
+    expect(
+      calls.find((call) => call.command === "open_http_trace")?.args,
+    ).toEqual({ id: "new-trace" });
     wrapper.unmount();
   });
 

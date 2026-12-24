@@ -402,23 +402,51 @@ pub fn list_http_traces(limit: Option<usize>) -> Result<Vec<HttpTraceSummary>, C
 #[tauri::command]
 pub fn open_http_trace(id: String) -> Result<(), CommandError> {
     let store = HttpTraceStore::new(cnb_bridge::paths::logs_dir().join("http-trace"));
-    store
-        .record_paths(&id)
+    match http_trace_open_target(&store, &id)? {
+        HttpTraceOpenTarget::Reveal(path) => tauri_plugin_opener::reveal_item_in_dir(path)
+            .map_err(|error| CommandError::new("open_http_trace_failed", error.to_string())),
+        HttpTraceOpenTarget::OpenDirectory(root) => {
+            std::fs::create_dir_all(&root)
+                .map_err(|error| CommandError::new("http_trace_dir_failed", error.to_string()))?;
+            tauri_plugin_opener::open_path(root, None::<&str>)
+                .map_err(|error| CommandError::new("open_http_trace_failed", error.to_string()))
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpTraceOpenTarget {
+    Reveal(std::path::PathBuf),
+    OpenDirectory(std::path::PathBuf),
+}
+
+fn http_trace_open_target(
+    store: &HttpTraceStore,
+    id: &str,
+) -> Result<HttpTraceOpenTarget, CommandError> {
+    let (_, response_path) = store
+        .record_paths(id)
         .map_err(|error| CommandError::new("invalid_http_trace", error))?;
-    std::fs::create_dir_all(store.root())
-        .map_err(|error| CommandError::new("http_trace_dir_failed", error.to_string()))?;
-    tauri_plugin_opener::open_path(store.root(), None::<&str>)
-        .map_err(|error| CommandError::new("open_http_trace_failed", error.to_string()))
+    let trace_path = response_path.with_file_name(format!("{id}.trace.json"));
+    if trace_path.is_file() {
+        Ok(HttpTraceOpenTarget::Reveal(trace_path))
+    } else {
+        Ok(HttpTraceOpenTarget::OpenDirectory(
+            store.root().to_path_buf(),
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_account_validation_error, is_allowed_external_url, map_organization_create_error,
+        apply_account_validation_error, http_trace_open_target, is_allowed_external_url,
+        map_organization_create_error, HttpTraceOpenTarget,
     };
     use cnb_bridge::account::{AccountManager, AccountState, AccountStore};
     use cnb_bridge::api::{ApiError, StatusCode};
     use cnb_bridge::bridge::BridgeError;
+    use cnb_bridge::http_trace::HttpTraceStore;
 
     fn signed_out_manager_with_alice() -> (tempfile::TempDir, std::sync::Arc<AccountManager>) {
         let temp = tempfile::tempdir().unwrap();
@@ -429,6 +457,43 @@ mod tests {
             .unwrap();
         manager.logout().unwrap();
         (temp, manager)
+    }
+
+    #[test]
+    fn reveals_existing_http_trace_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("http-trace");
+        std::fs::create_dir_all(&root).unwrap();
+        let trace_path = root.join("trace_1.trace.json");
+        std::fs::write(&trace_path, b"{}").unwrap();
+        let store = HttpTraceStore::new(root);
+
+        assert_eq!(
+            http_trace_open_target(&store, "trace_1").unwrap(),
+            HttpTraceOpenTarget::Reveal(trace_path)
+        );
+    }
+
+    #[test]
+    fn falls_back_to_http_trace_directory_without_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("http-trace");
+        let store = HttpTraceStore::new(root.clone());
+
+        assert_eq!(
+            http_trace_open_target(&store, "trace_legacy").unwrap(),
+            HttpTraceOpenTarget::OpenDirectory(root)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_http_trace_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = HttpTraceStore::new(temp.path().join("http-trace"));
+
+        let error = http_trace_open_target(&store, "../outside").unwrap_err();
+
+        assert_eq!(error.code, "invalid_http_trace");
     }
 
     fn active_manager_with_alice_and_bob() -> (tempfile::TempDir, std::sync::Arc<AccountManager>) {

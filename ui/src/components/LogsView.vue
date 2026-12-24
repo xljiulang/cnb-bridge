@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
+  FileSearch,
   FolderOpen,
   ListFilter,
   RefreshCw,
@@ -107,7 +108,8 @@ defineProps<{ app: DesktopApp }>();
           :key="trace.id"
           type="button"
           class="http-log-row"
-          :aria-label="app.httpTraceLabel(trace)"
+          :aria-label="`${app.httpTraceLabel(trace)}，在文件夹中定位 trace.json`"
+          title="在文件夹中定位 trace.json"
           @click="app.openTrace(trace.id)"
         >
           <span class="http-log-main">
@@ -132,7 +134,7 @@ defineProps<{ app: DesktopApp }>();
           >
             已截断
           </span>
-          <FolderOpen :size="15" aria-hidden="true" />
+          <FileSearch :size="15" aria-hidden="true" />
         </button>
       </div>
     </template>
