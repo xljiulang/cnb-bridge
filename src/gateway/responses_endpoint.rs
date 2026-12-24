@@ -126,15 +126,69 @@ pub(super) async fn handle_responses(
         if exchange.response.status().is_success() {
             break exchange;
         }
-        let response_status = exchange.response.status();
+        let UpstreamExchange {
+            response,
+            request_headers,
+            request_body,
+            request_target,
+            started,
+            started_at,
+        } = exchange;
+        let response_status = response.status();
         let status = status_from_reqwest(response_status);
-        let retry_after = exchange
-            .response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .cloned();
-        let response_headers = exchange.response.headers().clone();
-        let body = exchange.response.bytes().await.unwrap_or_default();
+        let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
+        let response_headers = response.headers().clone();
+        let finish_trace = |response_body: Option<&Bytes>, result: &str| {
+            let mut trace = begin_upstream_trace_parts(
+                &state,
+                &UpstreamTraceParts {
+                    protocol: "responses",
+                    request_headers: &request_headers,
+                    request_body: request_body.clone(),
+                    request_target: &request_target,
+                    started,
+                    started_at,
+                    response_headers: &response_headers,
+                    response_status,
+                },
+            );
+            let request_id = response_request_id(&trace);
+            log_gate_report(&state, &request_id, &gate_report);
+            if let Some(trace) = trace.as_mut() {
+                if let Some(body) = response_body {
+                    trace.write_response_chunk(body).ok();
+                }
+                let elapsed = trace.elapsed();
+                trace.finish(status.as_u16(), result, elapsed).ok();
+            }
+            request_id
+        };
+        let body = match tokio::time::timeout(
+            state.non_stream_timeout,
+            read_upstream_body_prefix(response, UPSTREAM_ERROR_BODY_LIMIT),
+        )
+        .await
+        {
+            Ok(Ok(body)) => body,
+            Ok(Err(error)) => {
+                let request_id = finish_trace(None, "stream_error");
+                return error_response_with_id(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_network_error",
+                    format!("failed to read upstream error response: {error}"),
+                    request_id,
+                );
+            }
+            Err(_) => {
+                let request_id = finish_trace(None, "failed");
+                return error_response_with_id(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    "upstream error response timed out",
+                    request_id,
+                );
+            }
+        };
         let text = String::from_utf8_lossy(&body).into_owned();
         let lower = text.to_ascii_lowercase();
         let removable = if status == StatusCode::BAD_REQUEST {
@@ -160,26 +214,7 @@ pub(super) async fn handle_responses(
             chat["stream"] = Value::Bool(true);
             continue;
         }
-        let trace = begin_upstream_trace_parts(
-            &state,
-            &UpstreamTraceParts {
-                protocol: "responses",
-                request_headers: &exchange.request_headers,
-                request_body: exchange.request_body.clone(),
-                request_target: &exchange.request_target,
-                started: exchange.started,
-                started_at: exchange.started_at,
-                response_headers: &response_headers,
-                response_status,
-            },
-        );
-        let request_id = response_request_id(&trace);
-        log_gate_report(&state, &request_id, &gate_report);
-        if let Some(mut trace) = trace {
-            trace.write_response_chunk(&body).ok();
-            let elapsed = trace.elapsed();
-            trace.finish(status.as_u16(), "failed", elapsed).ok();
-        }
+        let request_id = finish_trace(Some(&body), "failed");
         return upstream_error_from_text(
             status,
             retry_after,

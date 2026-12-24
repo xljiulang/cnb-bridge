@@ -211,12 +211,7 @@ impl CnbApi {
     /// Lists top-level namespaces owned by the current user.
     pub async fn list_owned_namespaces(&self, token: &str) -> Result<Vec<Namespace>, ApiError> {
         let namespaces: Vec<Namespace> = self
-            .send_json(
-                Method::GET,
-                "/user/groups?page=1&page_size=100",
-                token,
-                None::<&()>,
-            )
+            .paged_json(Method::GET, "/user/groups", token, None::<&()>)
             .await?;
         Ok(namespaces
             .into_iter()
@@ -383,19 +378,44 @@ impl CnbApi {
 
     /// Lists branches in a repository.
     pub async fn list_branches(&self, token: &str, slug: &str) -> Result<Vec<Branch>, ApiError> {
-        let path = format!("/{slug}/-/git/branches?page=1&page_size=100");
-        self.send_json(Method::GET, &path, token, None::<&()>).await
+        let path = format!("/{slug}/-/git/branches");
+        self.paged_json(Method::GET, &path, token, None::<&()>)
+            .await
     }
 
     /// Lists repositories visible to the current user.
     pub async fn list_repos(&self, token: &str) -> Result<Vec<Repo>, ApiError> {
-        self.send_json(
-            Method::GET,
-            "/user/repos?page=1&page_size=100",
-            token,
-            None::<&()>,
-        )
-        .await
+        self.paged_json(Method::GET, "/user/repos", token, None::<&()>)
+            .await
+    }
+
+    async fn paged_json<T, B>(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        body: Option<&B>,
+    ) -> Result<Vec<T>, ApiError>
+    where
+        T: for<'de> Deserialize<'de>,
+        B: Serialize + ?Sized,
+    {
+        const PAGE_SIZE: usize = 100;
+
+        let mut all = Vec::new();
+        for page in 1usize.. {
+            let separator = if path.contains('?') { '&' } else { '?' };
+            let page_path = format!("{path}{separator}page={page}&page_size={PAGE_SIZE}");
+            let mut items: Vec<T> = self
+                .send_json(method.clone(), &page_path, token, body)
+                .await?;
+            let page_len = items.len();
+            all.append(&mut items);
+            if page_len < PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// Creates a private repository under a user or group namespace.
@@ -557,6 +577,7 @@ fn parse_remote_error(text: &str) -> (Option<i64>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -582,6 +603,110 @@ mod tests {
             url,
             "https://api.cnb.cool/team/repo/-/git/contents/docs/hello%20world.md?ref=feature%2Ftest"
         );
+    }
+
+    #[tokio::test]
+    async fn lists_all_owned_namespace_pages_before_filtering() {
+        let server = MockServer::start().await;
+        let mut first_page = (0..100)
+            .map(|index| {
+                json!({
+                    "name": format!("group-{index}"),
+                    "path": format!("group-{index}"),
+                    "access_role": if index == 0 { "Owner" } else { "Developer" }
+                })
+            })
+            .collect::<Vec<_>>();
+        first_page[99]["access_role"] = json!("Owner");
+        Mock::given(method("GET"))
+            .and(path("/user/groups"))
+            .and(query_param("page", "1"))
+            .and(query_param("page_size", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(first_page)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user/groups"))
+            .and(query_param("page", "2"))
+            .and(query_param("page_size", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "name": "second-page",
+                "path": "second-page",
+                "access_role": "Owner"
+            }])))
+            .mount(&server)
+            .await;
+        let api = CnbApi::with_base_url(server.uri());
+
+        let namespaces = api.list_owned_namespaces("token").await.unwrap();
+
+        assert_eq!(
+            namespaces
+                .iter()
+                .map(|namespace| namespace.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["group-0", "group-99", "second-page"]
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_all_repository_pages() {
+        let server = MockServer::start().await;
+        let first_page = (0..100)
+            .map(|index| json!({ "name": format!("repo-{index}"), "path": format!("team/repo-{index}") }))
+            .collect::<Vec<_>>();
+        Mock::given(method("GET"))
+            .and(path("/user/repos"))
+            .and(query_param("page", "1"))
+            .and(query_param("page_size", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(first_page)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user/repos"))
+            .and(query_param("page", "2"))
+            .and(query_param("page_size", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "name": "last", "path": "team/last" }
+            ])))
+            .mount(&server)
+            .await;
+        let api = CnbApi::with_base_url(server.uri());
+
+        let repos = api.list_repos("token").await.unwrap();
+
+        assert_eq!(repos.len(), 101);
+        assert_eq!(repos.last().unwrap().path, "team/last");
+    }
+
+    #[tokio::test]
+    async fn lists_all_branch_pages() {
+        let server = MockServer::start().await;
+        let first_page = (0..100)
+            .map(|index| json!({ "name": format!("branch-{index}") }))
+            .collect::<Vec<_>>();
+        Mock::given(method("GET"))
+            .and(path("/team/repo/-/git/branches"))
+            .and(query_param("page", "1"))
+            .and(query_param("page_size", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!(first_page)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/team/repo/-/git/branches"))
+            .and(query_param("page", "2"))
+            .and(query_param("page_size", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "name": "last-branch" }
+            ])))
+            .mount(&server)
+            .await;
+        let api = CnbApi::with_base_url(server.uri());
+
+        let branches = api.list_branches("token", "team/repo").await.unwrap();
+
+        assert_eq!(branches.len(), 101);
+        assert_eq!(branches.last().unwrap().name, "last-branch");
     }
 
     #[test]

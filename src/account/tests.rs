@@ -674,6 +674,27 @@ fn organization_requirement_is_preserved_only_for_connected_accounts() {
 }
 
 #[test]
+fn organization_requirement_update_ignores_inactive_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager =
+        AccountManager::with_store(AccountStore::new(dir.path().join("account-auth.bin")));
+    manager
+        .complete_token_login("alice-token", Some("alice".to_string()), None, None, None)
+        .unwrap();
+    manager.logout().unwrap();
+    manager
+        .complete_token_login("bob-token", Some("bob".to_string()), None, None, None)
+        .unwrap();
+    manager.activate_account("alice", None).unwrap();
+    manager.set_needs_organization_for("alice", true);
+
+    let status = manager.set_needs_organization_for("bob", false);
+
+    assert_eq!(status.username.as_deref(), Some("alice"));
+    assert!(status.needs_organization);
+}
+
+#[test]
 fn identity_verification_failure_carries_action_and_is_cleared_on_login() {
     let dir = tempfile::tempdir().unwrap();
     let manager =

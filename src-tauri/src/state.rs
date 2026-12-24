@@ -62,17 +62,15 @@ pub struct DesktopState {
 impl DesktopState {
     /// Current persisted settings.
     pub fn settings(&self) -> Settings {
-        let mut settings = self.settings_store.load().unwrap_or_default();
-        if let Some(account_settings) = self.account.active_bridge_settings() {
-            settings.repo_namespace = account_settings.repo_namespace;
-            settings.repo_name = account_settings.repo_name;
-        }
-        settings
+        apply_account_bridge_settings(
+            self.settings_store.load().unwrap_or_default(),
+            &self.account,
+        )
     }
 
     /// Builds the snapshot shown by the renderer.
     pub async fn snapshot(&self) -> Result<AppSnapshot, CommandError> {
-        let settings = self.settings_store.load().unwrap_or_default();
+        let settings = self.settings();
         let bridge = self.bridge.snapshot().await;
         Ok(AppSnapshot {
             account: bridge.account.clone(),
@@ -85,6 +83,67 @@ impl DesktopState {
             models: self.models.clone(),
         })
     }
+}
+
+fn apply_account_bridge_settings(mut settings: Settings, account: &AccountManager) -> Settings {
+    if let Some(account_settings) = account.active_bridge_settings() {
+        settings.repo_namespace = account_settings.repo_namespace;
+        settings.repo_name = account_settings.repo_name;
+    }
+    settings
+}
+
+#[derive(Debug, Clone)]
+struct ExpectedAccountSession {
+    username: String,
+    access_token: String,
+}
+
+enum RestoredAccountFailure {
+    Invalid(String),
+    Network(String),
+}
+
+fn restored_session_matches(account: &AccountManager, expected: &ExpectedAccountSession) -> bool {
+    let status = account.status();
+    status.state == cnb_bridge::account::AccountState::Connected
+        && status
+            .username
+            .as_deref()
+            .is_some_and(|username| username.eq_ignore_ascii_case(&expected.username))
+        && account.active_credentials().is_some_and(|credentials| {
+            credentials
+                .username
+                .as_deref()
+                .is_some_and(|username| username.eq_ignore_ascii_case(&expected.username))
+                && credentials.access_token == expected.access_token
+        })
+}
+
+async fn apply_restored_account_failure(
+    account: &AccountManager,
+    transition: &SessionTransitionGate,
+    expected: &ExpectedAccountSession,
+    failure: RestoredAccountFailure,
+) -> bool {
+    transition
+        .run(|| async {
+            if !restored_session_matches(account, expected) {
+                return false;
+            }
+            match failure {
+                RestoredAccountFailure::Invalid(message) => {
+                    let _ = account.logout();
+                    let _ = account.remove_account(&expected.username);
+                    account.fail_token_login(message);
+                }
+                RestoredAccountFailure::Network(message) => {
+                    account.fail_account_login(&expected.username, message);
+                }
+            }
+            true
+        })
+        .await
 }
 
 /// Creates state and starts background work after the Tauri app is ready.
@@ -151,100 +210,154 @@ async fn forward_runtime_changes(mut changes: tokio::sync::watch::Receiver<()>, 
 
 fn ensure_organization_on_startup(bridge: Arc<Bridge>, app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let status = bridge.snapshot().await.account;
-        if status.state != cnb_bridge::account::AccountState::Connected {
-            return;
-        }
-        let Some(username) = status.username else {
-            return;
-        };
         let Some(state) = app.try_state::<DesktopState>() else {
             return;
         };
-        let token = match state.account.access_token().await {
-            Ok(token) => token,
-            Err(_) => return,
+        let status = state.account.status();
+        if status.state != cnb_bridge::account::AccountState::Connected {
+            return;
+        }
+        let Some(credentials) = state.account.active_credentials() else {
+            return;
         };
+        let Some(username) = credentials.username.clone() else {
+            return;
+        };
+        if status
+            .username
+            .as_deref()
+            .is_none_or(|active| !active.eq_ignore_ascii_case(&username))
+        {
+            return;
+        }
+        let expected = ExpectedAccountSession {
+            username,
+            access_token: credentials.access_token,
+        };
+        let token = expected.access_token.clone();
         let api = cnb_bridge::api::CnbApi::new();
-        match api.current_user(&token).await {
-            Ok(user) if user.username.eq_ignore_ascii_case(&username) => {
+        let user = match api.current_user(&token).await {
+            Ok(user) if user.username.eq_ignore_ascii_case(&expected.username) => user,
+            Ok(_) => {
+                if apply_restored_account_failure(
+                    &state.account,
+                    &state.session_transition,
+                    &expected,
+                    RestoredAccountFailure::Invalid("保存的账号与凭据不匹配".to_string()),
+                )
+                .await
+                {
+                    bridge.account_signed_out().await;
+                    let _ = app.emit("cnb-bridge://snapshot", ());
+                }
+                return;
+            }
+            Err(error) if error.is_auth_rejection() => {
+                if apply_restored_account_failure(
+                    &state.account,
+                    &state.session_transition,
+                    &expected,
+                    RestoredAccountFailure::Invalid(format!("登录凭据已失效: {error}")),
+                )
+                .await
+                {
+                    bridge.account_signed_out().await;
+                    let _ = app.emit("cnb-bridge://snapshot", ());
+                }
+                return;
+            }
+            Err(error) => {
+                if apply_restored_account_failure(
+                    &state.account,
+                    &state.session_transition,
+                    &expected,
+                    RestoredAccountFailure::Network(format!("恢复登录失败: {error}")),
+                )
+                .await
+                {
+                    state.logger.log(
+                        "warn",
+                        format!("启动时校验账号 {} 失败: {error}", expected.username),
+                    );
+                    bridge.account_signed_out().await;
+                    let _ = app.emit("cnb-bridge://snapshot", ());
+                }
+                return;
+            }
+        };
+        let still_current = state
+            .session_transition
+            .run(|| async {
+                if !restored_session_matches(&state.account, &expected) {
+                    return false;
+                }
                 if let Err(error) = state
                     .account
-                    .update_profile_nickname(&username, Some(&user.nickname))
+                    .update_profile_nickname(&expected.username, Some(&user.nickname))
                 {
                     state
                         .logger
                         .log("warn", format!("启动时保存 CNB 昵称失败: {error}"));
                 }
-            }
-            Ok(_) => {
-                invalidate_restored_account(&app, &username, "保存的账号与凭据不匹配");
-                return;
-            }
-            Err(error) if error.is_auth_rejection() => {
-                invalidate_restored_account(&app, &username, &format!("登录凭据已失效: {error}"));
-                return;
-            }
-            Err(error) => {
-                state
-                    .account
-                    .fail_account_login(&username, format!("恢复登录失败: {error}"));
-                state
-                    .logger
-                    .log("warn", format!("启动时校验账号 {username} 失败: {error}"));
-                bridge.account_signed_out().await;
-                let _ = app.emit("cnb-bridge://snapshot", ());
-                return;
-            }
+                true
+            })
+            .await;
+        if !still_current {
+            return;
         }
         match api.list_owned_namespaces(&token).await {
             Ok(_) => {}
             Err(error) if error.is_auth_rejection() => {
-                invalidate_restored_account(&app, &username, &format!("登录凭据已失效: {error}"));
+                if apply_restored_account_failure(
+                    &state.account,
+                    &state.session_transition,
+                    &expected,
+                    RestoredAccountFailure::Invalid(format!("登录凭据已失效: {error}")),
+                )
+                .await
+                {
+                    bridge.account_signed_out().await;
+                    let _ = app.emit("cnb-bridge://snapshot", ());
+                }
                 return;
             }
             Err(error) => {
-                state
-                    .account
-                    .fail_account_login(&username, format!("恢复登录失败: {error}"));
-                state.logger.log(
-                    "warn",
-                    format!("启动时读取账号 {username} 组织失败: {error}"),
-                );
-                bridge.account_signed_out().await;
-                let _ = app.emit("cnb-bridge://snapshot", ());
+                if apply_restored_account_failure(
+                    &state.account,
+                    &state.session_transition,
+                    &expected,
+                    RestoredAccountFailure::Network(format!("恢复登录失败: {error}")),
+                )
+                .await
+                {
+                    state.logger.log(
+                        "warn",
+                        format!("启动时读取账号 {} 组织失败: {error}", expected.username),
+                    );
+                    bridge.account_signed_out().await;
+                    let _ = app.emit("cnb-bridge://snapshot", ());
+                }
                 return;
             }
         }
-        match bridge.ensure_account_organization().await {
-            Ok(()) => {}
-            Err(error) => {
-                state
-                    .logger
-                    .log("warn", format!("启动时检查 CNB Owner 组织失败: {error}"));
-            }
+        let organization_result = state
+            .session_transition
+            .run(|| async {
+                if !restored_session_matches(&state.account, &expected) {
+                    return None;
+                }
+                Some(bridge.ensure_account_organization().await)
+            })
+            .await;
+        let Some(organization_result) = organization_result else {
+            return;
+        };
+        if let Err(error) = organization_result {
+            state
+                .logger
+                .log("warn", format!("启动时检查 CNB Owner 组织失败: {error}"));
         }
         let _ = app.emit("cnb-bridge://snapshot", ());
-    });
-}
-
-fn invalidate_restored_account(app: &AppHandle, username: &str, message: &str) {
-    let Some(state) = app.try_state::<DesktopState>() else {
-        return;
-    };
-    let _ = state.account.logout();
-    let _ = state.account.remove_account(username);
-    state.account.fail_token_login(message);
-    state
-        .logger
-        .log("warn", format!("已删除失效账号 {username}: {message}"));
-    tauri::async_runtime::spawn({
-        let bridge = Arc::clone(&state.bridge);
-        let app = app.clone();
-        async move {
-            bridge.account_signed_out().await;
-            let _ = app.emit("cnb-bridge://snapshot", ());
-        }
     });
 }
 
@@ -285,6 +398,116 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::{mpsc, oneshot};
+
+    fn account_manager_with_active_bob() -> (tempfile::TempDir, Arc<AccountManager>) {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = AccountManager::with_store(cnb_bridge::account::AccountStore::new(
+            temp.path().join("account.bin"),
+        ));
+        manager
+            .complete_token_login("alice-token", Some("alice".to_string()), None, None, None)
+            .unwrap();
+        manager.logout().unwrap();
+        manager
+            .complete_token_login("bob-token", Some("bob".to_string()), None, None, None)
+            .unwrap();
+        (temp, manager)
+    }
+
+    #[test]
+    fn effective_settings_include_the_active_account_repository() {
+        let (_temp, manager) = account_manager_with_active_bob();
+        manager
+            .update_active_bridge_settings(cnb_bridge::account::AccountBridgeSettings {
+                repo_namespace: "bob-team".to_string(),
+                repo_name: "bob-bridge".to_string(),
+            })
+            .unwrap();
+
+        let settings = apply_account_bridge_settings(Settings::default(), &manager);
+
+        assert_eq!(settings.repo_namespace, "bob-team");
+        assert_eq!(settings.repo_name, "bob-bridge");
+    }
+
+    #[tokio::test]
+    async fn stale_startup_auth_failure_does_not_logout_current_account() {
+        let (_temp, manager) = account_manager_with_active_bob();
+        let expected_alice = ExpectedAccountSession {
+            username: "alice".to_string(),
+            access_token: "alice-token".to_string(),
+        };
+
+        let applied = apply_restored_account_failure(
+            &manager,
+            &SessionTransitionGate::default(),
+            &expected_alice,
+            RestoredAccountFailure::Invalid("alice expired".to_string()),
+        )
+        .await;
+
+        assert!(!applied);
+        assert_eq!(
+            manager.status().state,
+            cnb_bridge::account::AccountState::Connected
+        );
+        assert_eq!(manager.status().username.as_deref(), Some("bob"));
+        assert!(manager
+            .accounts()
+            .iter()
+            .any(|account| account.username == "alice"));
+    }
+
+    #[tokio::test]
+    async fn stale_startup_network_failure_does_not_fail_current_account() {
+        let (_temp, manager) = account_manager_with_active_bob();
+        let expected_alice = ExpectedAccountSession {
+            username: "alice".to_string(),
+            access_token: "alice-token".to_string(),
+        };
+
+        let applied = apply_restored_account_failure(
+            &manager,
+            &SessionTransitionGate::default(),
+            &expected_alice,
+            RestoredAccountFailure::Network("alice timed out".to_string()),
+        )
+        .await;
+
+        assert!(!applied);
+        assert_eq!(
+            manager.status().state,
+            cnb_bridge::account::AccountState::Connected
+        );
+        assert_eq!(manager.status().username.as_deref(), Some("bob"));
+    }
+
+    #[tokio::test]
+    async fn current_startup_auth_failure_removes_the_target_account() {
+        let (_temp, manager) = account_manager_with_active_bob();
+        let expected_bob = ExpectedAccountSession {
+            username: "bob".to_string(),
+            access_token: "bob-token".to_string(),
+        };
+
+        let applied = apply_restored_account_failure(
+            &manager,
+            &SessionTransitionGate::default(),
+            &expected_bob,
+            RestoredAccountFailure::Invalid("bob expired".to_string()),
+        )
+        .await;
+
+        assert!(applied);
+        assert_eq!(
+            manager.status().state,
+            cnb_bridge::account::AccountState::Failed
+        );
+        assert!(manager
+            .accounts()
+            .iter()
+            .all(|account| account.username != "bob"));
+    }
 
     #[tokio::test]
     async fn forwards_bridge_runtime_changes_to_the_ui_notifier() {

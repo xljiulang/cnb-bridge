@@ -159,7 +159,13 @@ impl HttpTraceStore {
                 directory_size(&path)
             };
             let group = groups.entry(id.clone()).or_insert_with(|| RecordGroup {
-                timestamp_ms: trace_start_ms(&id).unwrap_or(0),
+                timestamp_ms: trace_start_ms(&id).unwrap_or_else(|| {
+                    modified
+                        .duration_since(UNIX_EPOCH)
+                        .ok()
+                        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+                        .unwrap_or(0)
+                }),
                 modified,
                 size: 0,
                 paths: Vec::new(),

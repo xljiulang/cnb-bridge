@@ -262,6 +262,13 @@ pub async fn start_bridge(state: State<'_, DesktopState>) -> Result<AppSnapshot,
 pub async fn create_cnb_namespace(
     state: State<'_, DesktopState>,
 ) -> Result<AccountStatus, CommandError> {
+    state
+        .session_transition
+        .run(|| create_cnb_namespace_locked(state.inner()))
+        .await
+}
+
+async fn create_cnb_namespace_locked(state: &DesktopState) -> Result<AccountStatus, CommandError> {
     let _create_guard = state.organization_create_lock.lock().await;
     let current = state.account.status();
     if !current.needs_organization {

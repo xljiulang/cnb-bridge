@@ -66,6 +66,10 @@ $agentVersion = Read-VersionMatch `
   -Description "Template agent version"
 Assert-Version "templates/cnb-ai-bridge/agent/agent.mjs" $agentVersion $version
 
+$templateMarker = Get-Content -LiteralPath "templates/cnb-ai-bridge/.cnb-ai-bridge/workspace.json" -Raw |
+  ConvertFrom-Json
+Assert-Version "templates/cnb-ai-bridge/.cnb-ai-bridge/workspace.json" $templateMarker.version $version
+
 if ($ReleaseTag) {
   if ($ReleaseTag -notmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
     throw "Release tag '$ReleaseTag' must use the format v<major>.<minor>.<patch>"

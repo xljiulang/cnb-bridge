@@ -2,6 +2,7 @@
 
 use crate::api::{ApiError, Branch, CnbApi, Namespace, Repo, WorkspaceDetail};
 use git2::{RemoteCallbacks, Repository, Signature};
+use serde::Deserialize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +13,20 @@ const TEMPLATE_MARKER: &str = ".cnb-ai-bridge/workspace.json";
 const TEMPLATE_SCHEMA: u64 = 4;
 const DEFAULT_BRANCH: &str = "main";
 const LEGACY_BRANCH: &str = "master";
+
+#[derive(Debug, Deserialize)]
+struct TemplateMetadata {
+    schema: u64,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemplateSyncDecision {
+    UpToDate,
+    Update,
+    KeepNewer,
+}
 
 const CNB_YML: &str = include_str!("../templates/cnb-ai-bridge/.cnb.yml");
 const WORKSPACE_MARKER: &str =
@@ -205,8 +220,13 @@ impl<'a> RepoProvisioner<'a> {
                         .file_exists(token, &slug, TEMPLATE_MARKER, branch)
                         .await?
                     {
-                        let schema = template_schema(self.api, token, &slug, branch).await?;
-                        if schema < TEMPLATE_SCHEMA {
+                        let metadata = template_metadata(self.api, token, &slug, branch).await?;
+                        if template_sync_decision(
+                            metadata.schema,
+                            metadata.version.as_deref(),
+                            env!("CARGO_PKG_VERSION"),
+                        ) == TemplateSyncDecision::Update
+                        {
                             let remote_url = format!("{}/{slug}", self.remote_base_url);
                             let token_for_sync = token.to_string();
                             let slug_for_sync = slug.clone();
@@ -437,18 +457,7 @@ fn sync_template_to_existing(
         .map_err(|error| format!("设置现有仓库分支 {branch} 失败: {error}"))?;
     repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
         .map_err(|error| format!("检出现有仓库分支 {branch} 失败: {error}"))?;
-    let preserved_root_files = [".cnb.yml", "README.md"]
-        .into_iter()
-        .filter_map(|path| {
-            let full = dir.path().join(path);
-            std::fs::read(&full).ok().map(|contents| (path, contents))
-        })
-        .collect::<Vec<_>>();
     write_template(dir.path())?;
-    for (path, contents) in preserved_root_files {
-        std::fs::write(dir.path().join(path), contents)
-            .map_err(|error| format!("恢复用户管理的仓库文件 {path} 失败: {error}"))?;
-    }
     let obsolete_models = dir.path().join("agent/models.json");
     if obsolete_models.is_file() {
         std::fs::remove_file(&obsolete_models).map_err(|error| {
@@ -556,28 +565,60 @@ async fn confirm_template_branch(
             "推送后未找到分支 {branch}"
         )));
     }
-    let schema = template_schema(api, token, slug, branch).await?;
-    if schema < TEMPLATE_SCHEMA {
+    let metadata = template_metadata(api, token, slug, branch).await?;
+    if template_sync_decision(
+        metadata.schema,
+        metadata.version.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+    ) == TemplateSyncDecision::Update
+    {
         return Err(RepoProvisionError::Message(format!(
-            "分支 {branch} 的模板版本为 {schema}，尚未升级到 {TEMPLATE_SCHEMA}"
+            "分支 {branch} 的模板内容尚未升级到 {}",
+            env!("CARGO_PKG_VERSION")
         )));
     }
     Ok(())
 }
 
-async fn template_schema(
+async fn template_metadata(
     api: &CnbApi,
     token: &str,
     slug: &str,
     branch: &str,
-) -> Result<u64, RepoProvisionError> {
+) -> Result<TemplateMetadata, RepoProvisionError> {
     let text = api.file_text(token, slug, TEMPLATE_MARKER, branch).await?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| RepoProvisionError::Message(format!("模板标记不是有效 JSON: {error}")))?;
-    value
-        .get("schema")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| RepoProvisionError::Message("模板标记缺少 schema".to_string()))
+    serde_json::from_str(&text)
+        .map_err(|error| RepoProvisionError::Message(format!("模板标记格式无效: {error}")))
+}
+
+fn template_sync_decision(
+    schema: u64,
+    remote_version: Option<&str>,
+    current_version: &str,
+) -> TemplateSyncDecision {
+    if schema > TEMPLATE_SCHEMA {
+        return TemplateSyncDecision::KeepNewer;
+    }
+    let Some(remote_version) = remote_version.and_then(version_parts) else {
+        return TemplateSyncDecision::Update;
+    };
+    let Some(current_version) = version_parts(current_version) else {
+        return TemplateSyncDecision::UpToDate;
+    };
+    match remote_version.cmp(&current_version) {
+        std::cmp::Ordering::Less => TemplateSyncDecision::Update,
+        std::cmp::Ordering::Greater => TemplateSyncDecision::KeepNewer,
+        std::cmp::Ordering::Equal if schema < TEMPLATE_SCHEMA => TemplateSyncDecision::Update,
+        std::cmp::Ordering::Equal => TemplateSyncDecision::UpToDate,
+    }
+}
+
+fn version_parts(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    (parts.next().is_none()).then_some((major, minor, patch))
 }
 
 fn write_template(dir: &Path) -> Result<(), String> {
@@ -631,10 +672,15 @@ mod tests {
         }
     }
 
-    fn marker_body(schema: u64) -> serde_json::Value {
+    fn marker_body(schema: u64, version: Option<&str>) -> serde_json::Value {
         use base64::Engine as _;
 
-        let content = format!(r#"{{"product":"cnb-ai-bridge","schema":{schema}}}"#);
+        let content = version.map_or_else(
+            || format!(r#"{{"product":"cnb-ai-bridge","schema":{schema}}}"#),
+            |version| {
+                format!(r#"{{"product":"cnb-ai-bridge","schema":{schema},"version":"{version}"}}"#)
+            },
+        );
         serde_json::json!({
             "type": "blob",
             "encoding": "base64",
@@ -885,7 +931,10 @@ mod tests {
             .and(path(
                 "/xljiulang/cnb-ai-bridge/-/git/contents/.cnb-ai-bridge/workspace.json",
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(marker_body(TEMPLATE_SCHEMA)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(marker_body(
+                TEMPLATE_SCHEMA,
+                Some(env!("CARGO_PKG_VERSION")),
+            )))
             .mount(&server)
             .await;
         let api = CnbApi::with_base_url(server.uri());
@@ -998,7 +1047,10 @@ mod tests {
             .and(path(
                 "/xljiulang/cnb-ai-bridge/-/git/contents/.cnb-ai-bridge/workspace.json",
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(marker_body(TEMPLATE_SCHEMA)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(marker_body(
+                TEMPLATE_SCHEMA,
+                Some(env!("CARGO_PKG_VERSION")),
+            )))
             .mount(&server)
             .await;
         let api = CnbApi::with_base_url(server.uri());
@@ -1062,7 +1114,10 @@ mod tests {
             .and(path(
                 "/xljiulang/cnb-ai-bridge/-/git/contents/.cnb-ai-bridge/workspace.json",
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(marker_body(TEMPLATE_SCHEMA)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(marker_body(
+                TEMPLATE_SCHEMA,
+                Some(env!("CARGO_PKG_VERSION")),
+            )))
             .mount(&server)
             .await;
         let api = CnbApi::with_base_url(server.uri());
@@ -1178,7 +1233,10 @@ mod tests {
             .and(path(
                 "/xljiulang/cnb-ai-bridge/-/git/contents/.cnb-ai-bridge/workspace.json",
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(marker_body(TEMPLATE_SCHEMA)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(marker_body(
+                TEMPLATE_SCHEMA,
+                Some(env!("CARGO_PKG_VERSION")),
+            )))
             .mount(&server)
             .await;
         let api = CnbApi::with_base_url(server.uri());
@@ -1385,7 +1443,10 @@ mod tests {
                 } else {
                     4
                 };
-                ResponseTemplate::new(200).set_body_json(marker_body(schema))
+                ResponseTemplate::new(200).set_body_json(marker_body(
+                    schema,
+                    (schema == TEMPLATE_SCHEMA).then_some(env!("CARGO_PKG_VERSION")),
+                ))
             })
             .mount(&server)
             .await;
@@ -1405,10 +1466,91 @@ mod tests {
         let marker_blob = remote.find_blob(marker.id()).unwrap();
         let marker_text = std::str::from_utf8(marker_blob.content()).unwrap();
         assert!(marker_text.contains(r#""schema": 4"#));
+        assert!(marker_text.contains(&format!(r#""version": "{}""#, env!("CARGO_PKG_VERSION"))));
         assert!(tree.get_path(Path::new("agent/models.json")).is_err());
         let cnb_yml = tree.get_path(Path::new(".cnb.yml")).unwrap();
         let cnb_yml_blob = remote.find_blob(cnb_yml.id()).unwrap();
         let yml_text = std::str::from_utf8(cnb_yml_blob.content()).unwrap();
-        assert!(yml_text.contains("keepAliveTimeout"));
+        assert!(!yml_text.contains("keepAliveTimeout"));
+    }
+
+    #[test]
+    fn template_sync_decision_tracks_versions_without_downgrading() {
+        assert_eq!(
+            template_sync_decision(TEMPLATE_SCHEMA, None, env!("CARGO_PKG_VERSION")),
+            TemplateSyncDecision::Update
+        );
+        assert_eq!(
+            template_sync_decision(TEMPLATE_SCHEMA, Some("1.0.2"), env!("CARGO_PKG_VERSION")),
+            TemplateSyncDecision::Update
+        );
+        assert_eq!(
+            template_sync_decision(
+                TEMPLATE_SCHEMA,
+                Some(env!("CARGO_PKG_VERSION")),
+                env!("CARGO_PKG_VERSION")
+            ),
+            TemplateSyncDecision::UpToDate
+        );
+        assert_eq!(
+            template_sync_decision(TEMPLATE_SCHEMA, Some("99.0.0"), env!("CARGO_PKG_VERSION")),
+            TemplateSyncDecision::KeepNewer
+        );
+        assert_eq!(
+            template_sync_decision(
+                TEMPLATE_SCHEMA + 1,
+                Some("1.0.2"),
+                env!("CARGO_PKG_VERSION")
+            ),
+            TemplateSyncDecision::KeepNewer
+        );
+    }
+
+    #[tokio::test]
+    async fn current_template_version_does_not_require_a_git_push() {
+        let remote_root = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user/repos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "name": "cnb-ai-bridge", "path": "xljiulang/cnb-ai-bridge" }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user/groups"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "name": "xljiulang", "path": "xljiulang", "access_role": "Owner" }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xljiulang/cnb-ai-bridge/-/git/branches"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "name": "main" }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/xljiulang/cnb-ai-bridge/-/git/contents/.cnb-ai-bridge/workspace.json",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(marker_body(
+                TEMPLATE_SCHEMA,
+                Some(env!("CARGO_PKG_VERSION")),
+            )))
+            .mount(&server)
+            .await;
+        let api = CnbApi::with_base_url(server.uri());
+        let provisioner =
+            RepoProvisioner::with_remote_base_url(&api, remote_root.path().to_str().unwrap());
+
+        let info = provisioner
+            .ensure("token", "cnb-ai-bridge", "", true)
+            .await
+            .unwrap();
+
+        assert!(!info.created);
+        assert_eq!(info.branch, "main");
     }
 }

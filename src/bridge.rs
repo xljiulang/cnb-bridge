@@ -207,7 +207,8 @@ impl Bridge {
                     ),
                 );
                 self.set_state(BridgeState::Connecting).await;
-                self.spawn_warm_profile_refresh(token.clone());
+                let username = self.account.status().username.unwrap_or_default();
+                self.spawn_warm_profile_refresh(token.clone(), username);
                 return self
                     .connect_workspace(session, started, &mut phase_started)
                     .await;
@@ -402,7 +403,7 @@ impl Bridge {
         }
     }
 
-    fn spawn_warm_profile_refresh(&self, token: String) {
+    fn spawn_warm_profile_refresh(&self, token: String, username: String) {
         let api = self.api.clone();
         let account = Arc::clone(&self.account);
         let logger = Arc::clone(&self.logger);
@@ -424,8 +425,11 @@ impl Bridge {
             }
             match api.list_owned_namespaces(&token).await {
                 Ok(namespaces) => {
-                    account.set_needs_organization(namespaces.is_empty());
-                    changed = true;
+                    let before = account.status().needs_organization;
+                    let after = account
+                        .set_needs_organization_for(&username, namespaces.is_empty())
+                        .needs_organization;
+                    changed |= before != after;
                 }
                 Err(error) => {
                     logger.log("warn", format!("后台刷新 CNB 组织状态失败: {error}"));
@@ -811,10 +815,10 @@ impl Bridge {
     ) -> Result<(), BridgeError> {
         let namespaces = self.api.list_owned_namespaces(token).await?;
         if !namespaces.is_empty() {
-            self.account.set_needs_organization(false);
+            self.account.set_needs_organization_for(username, false);
             return Ok(());
         }
-        self.account.set_needs_organization(true);
+        self.account.set_needs_organization_for(username, true);
         let username = username.trim();
         if username.is_empty() {
             return Err(BridgeError::Other(
@@ -831,7 +835,7 @@ impl Bridge {
                 "CNB Bridge root organization",
             )
             .await?;
-        self.account.set_needs_organization(false);
+        self.account.set_needs_organization_for(username, false);
         self.logger
             .log("info", format!("CNB 根组织 {username} 已就绪"));
         Ok(())
@@ -1071,7 +1075,7 @@ mod tests {
         bridge.api = CnbApi::with_base_url(server.uri());
         let mut changes = bridge.subscribe_runtime_changes();
 
-        bridge.spawn_warm_profile_refresh("token".to_string());
+        bridge.spawn_warm_profile_refresh("token".to_string(), "alice".to_string());
         tokio::time::timeout(std::time::Duration::from_millis(500), changes.changed())
             .await
             .expect("profile refresh notification timed out")

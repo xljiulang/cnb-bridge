@@ -2799,6 +2799,78 @@ async fn upstream_errors_are_recorded_as_raw_http_messages() {
 }
 
 #[tokio::test]
+async fn responses_error_body_is_bounded_to_64_kib() {
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": { "message": "x".repeat(70 * 1024) }
+                })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, _bridge, gateway) = test_gateway_with_upstream(port).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/responses", gateway.port()))
+        .json(&json!({ "model": "model", "input": "hello" }))
+        .send()
+        .await
+        .unwrap();
+    let payload: Value = response.json().await.unwrap();
+
+    assert!(payload["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.len() <= 64 * 1024));
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn responses_error_body_respects_non_stream_timeout() {
+    let upstream = Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            let stream = futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok::<_, std::io::Error>(Bytes::from_static(br#"{"error":{"message":"late"}}"#))
+            });
+            Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+    let (_temp, _bridge, gateway) =
+        test_gateway_with_upstream_timeout(port, Duration::from_millis(100)).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}/v1/responses", gateway.port()))
+        .json(&json!({ "model": "model", "input": "hello" }))
+        .send()
+        .await
+        .unwrap();
+    let payload: Value = response.json().await.unwrap();
+
+    assert_eq!(payload["error"]["code"], "upstream_timeout");
+    gateway.stop().await;
+    upstream_task.abort();
+}
+
+#[tokio::test]
 async fn chat_streaming_retries_502_with_the_same_request() {
     let calls = Arc::new(AtomicUsize::new(0));
     let captured = Arc::new(Mutex::new(Vec::<(HeaderMap, Bytes)>::new()));

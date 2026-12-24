@@ -1416,4 +1416,34 @@ describe("App shell", () => {
     ).toEqual({ url: "https://github.com/xljiulang/cnb-bridge" });
     wrapper.unmount();
   });
+
+  it("shows unknown instead of a stale version when the snapshot has no version", async () => {
+    mockWindows("main");
+    mockIPC(
+      (command) => {
+        switch (command) {
+          case "get_snapshot":
+            return { ...snapshot, version: "" };
+          case "get_logs":
+          case "list_http_traces":
+          case "list_namespaces":
+            return [];
+          case "get_cnb_usage":
+            return null;
+          default:
+            return null;
+        }
+      },
+      { shouldMockEvents: true },
+    );
+    const wrapper = mount(App);
+    await flushPromises();
+
+    await wrapper.findAll("nav button")[3].trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".details-card").text()).toContain("未知");
+    expect(wrapper.find(".details-card").text()).not.toContain("1.0.0");
+    wrapper.unmount();
+  });
 });

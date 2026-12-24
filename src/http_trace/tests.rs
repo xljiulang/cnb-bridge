@@ -182,6 +182,38 @@ fn cleanup_removes_flat_pairs_and_supports_legacy_meta() {
 }
 
 #[test]
+fn cleanup_retains_fresh_legacy_trace_without_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = HttpTraceStore::new(dir.path());
+    let legacy = dir.path().join("trace_legacy");
+    fs::create_dir_all(&legacy).unwrap();
+    let legacy_summary = HttpTraceSummary {
+        id: "trace_legacy".to_string(),
+        started_at: chrono::Local::now().to_rfc3339(),
+        method: "POST".to_string(),
+        path: "/responses".to_string(),
+        status: 200,
+        elapsed_ms: 12,
+        protocol: "responses->chat".to_string(),
+        stream: true,
+        request_bytes: 10,
+        response_bytes: 20,
+        request_truncated: false,
+        response_truncated: false,
+        result: "completed".to_string(),
+    };
+    fs::write(
+        legacy.join("meta.json"),
+        serde_json::to_vec(&legacy_summary).unwrap(),
+    )
+    .unwrap();
+
+    store.cleanup_now().unwrap();
+
+    assert!(legacy.is_dir());
+}
+
+#[test]
 fn abnormal_filter_discards_successful_completed_exchange() {
     let dir = tempfile::tempdir().unwrap();
     let store = HttpTraceStore::new(dir.path());

@@ -144,10 +144,11 @@ pub fn redact_secrets(value: &str) -> String {
 }
 
 fn mask_secret(value: &str) -> String {
-    if value.len() <= 12 {
-        value.to_string()
+    if value.chars().count() <= 8 {
+        "***".to_string()
     } else {
-        format!("{}...", &value[..8])
+        let prefix = value.chars().take(4).collect::<String>();
+        format!("{prefix}...")
     }
 }
 
@@ -171,7 +172,25 @@ mod tests {
     fn redacts_bearer_tokens() {
         let redacted = redact_secrets("Authorization: Bearer abcdefghijklmnop");
         assert!(!redacted.contains("abcdefghijklmnop"));
-        assert!(redacted.contains("Bearer abcdefgh..."));
+        assert!(redacted.contains("Bearer abcd..."));
+    }
+
+    #[test]
+    fn redacts_short_tokens_and_multibyte_secrets_safely() {
+        assert_eq!(redact_secrets("Bearer abc"), "Bearer ***");
+        assert_eq!(redact_secrets("token=abc"), "token=***");
+        assert_eq!(
+            redact_secrets("Authorization: Bearer 中文中文中文"),
+            "Authorization: Bearer ***"
+        );
+        assert_eq!(
+            redact_secrets("Bearer 中文中文中文中文中文"),
+            "Bearer 中文中文..."
+        );
+        assert_eq!(
+            redact_secrets("token=中文中文中文中文中文"),
+            "token=中文中文..."
+        );
     }
 
     #[test]

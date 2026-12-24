@@ -114,11 +114,27 @@ impl WebAuthClient {
         &self,
         session: &WebSession,
     ) -> Result<Vec<WebNamespace>, WebAuthError> {
-        let value = self
-            .request(Method::GET, "/user/groups", session, None)
-            .await?;
-        let namespaces = serde_json::from_value::<Vec<WebNamespace>>(unwrap_result(value))
-            .map_err(|error| WebAuthError::InvalidResponse(error.to_string()))?;
+        const PAGE_SIZE: usize = 100;
+
+        let mut namespaces = Vec::new();
+        for page in 1usize.. {
+            let value = self
+                .request(
+                    Method::GET,
+                    &format!("/user/groups?page={page}&page_size={PAGE_SIZE}"),
+                    session,
+                    None,
+                )
+                .await?;
+            let mut page_namespaces =
+                serde_json::from_value::<Vec<WebNamespace>>(unwrap_result(value))
+                    .map_err(|error| WebAuthError::InvalidResponse(error.to_string()))?;
+            let page_len = page_namespaces.len();
+            namespaces.append(&mut page_namespaces);
+            if page_len < PAGE_SIZE {
+                break;
+            }
+        }
         Ok(namespaces
             .into_iter()
             .filter(|namespace| {
@@ -560,6 +576,53 @@ mod tests {
             .ensure_ssh_key(&session(), "CNB Bridge", public_key)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn owned_namespaces_reads_all_pages_before_filtering() {
+        let server = MockServer::start().await;
+        let first_page = (0..100)
+            .map(|index| {
+                json!({
+                    "name": format!("group-{index}"),
+                    "path": format!("group-{index}"),
+                    "access_role": if index == 0 { "Owner" } else { "Developer" }
+                })
+            })
+            .collect::<Vec<_>>();
+        Mock::given(method("GET"))
+            .and(path("/user/groups"))
+            .and(query_param("page", "1"))
+            .and(query_param("page_size", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": first_page
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user/groups"))
+            .and(query_param("page", "2"))
+            .and(query_param("page_size", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": [{
+                    "name": "second-page",
+                    "path": "second-page",
+                    "access_role": "Owner"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let client = WebAuthClient::with_base_url(server.uri());
+
+        let namespaces = client.owned_namespaces(&session()).await.unwrap();
+
+        assert_eq!(
+            namespaces
+                .iter()
+                .map(|namespace| namespace.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["group-0", "second-page"]
+        );
     }
 
     #[tokio::test]

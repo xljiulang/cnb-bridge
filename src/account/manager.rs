@@ -88,6 +88,25 @@ impl AccountManager {
         status.clone()
     }
 
+    /// Updates organization readiness only when notifications still belong to
+    /// the active connected account.
+    pub fn set_needs_organization_for(
+        &self,
+        username: &str,
+        needs_organization: bool,
+    ) -> AccountStatus {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if status.state == AccountState::Connected
+            && status
+                .username
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(username.trim()))
+        {
+            status.needs_organization = needs_organization;
+        }
+        status.clone()
+    }
+
     /// Marks WebView authorization as in progress.
     pub fn begin_token_login(&self) {
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = AccountStatus::signing_in();

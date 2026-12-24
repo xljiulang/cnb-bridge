@@ -1,6 +1,6 @@
 use super::*;
 
-const UPSTREAM_ERROR_BODY_LIMIT: usize = 64 * 1024;
+pub(super) const UPSTREAM_ERROR_BODY_LIMIT: usize = 64 * 1024;
 const UPSTREAM_MAX_ATTEMPTS: usize = 3;
 const UPSTREAM_RETRY_DELAYS: [Duration; UPSTREAM_MAX_ATTEMPTS - 1] =
     [Duration::from_millis(500), Duration::from_secs(1)];
