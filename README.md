@@ -58,7 +58,7 @@ Responses 回译会保留上游合法 function arguments 的原始字节，流�
 
 多个匹配 profile 按注册顺序执行；未匹配时不修改品牌或路径文本。`developer` 角色改写保持全局生效。新增品牌门禁时只需注册目标 UA 产品和规则，无需修改 Chat/Responses 调用链。规则幂等，可安全重复执行。
 
-发往上游的 User-Agent 会统一覆盖为 `WorkBuddy/<客户端版本>`，当前版本为 `WorkBuddy/1.0.3`。Authorization、Cookie、会话头和其他客户端头保持不变。
+发往上游的 User-Agent 会统一覆盖为 `WorkBuddy/<客户端版本>`，当前版本为 `WorkBuddy/1.0.4`。Authorization、Cookie、会话头和其他客户端头保持不变。
 
 如果上游仍返回 `11128`，客户端不会自动重试，而是返回稳定的 `prompt_gate_blocked` 错误，并在运行日志记录命中的 profile/rule 和上游 request ID。
 
@@ -120,14 +120,14 @@ pwsh -File scripts/cargo-local-compat.ps1 clippy --workspace --all-targets -- -D
 
 ## GitHub Actions 发布
 
-正式版本通过推送版本标签发布。先确认应用版本统一为 `1.0.3`，再在 `main` 最新提交上创建并推送标签：
+正式版本通过推送版本标签发布。先确认应用版本统一为 `1.0.4`，再在 `main` 最新提交上创建并推送标签：
 
 ```powershell
-git tag v1.0.3
-git push origin v1.0.3
+git tag v1.0.4
+git push origin v1.0.4
 ```
 
-标签必须符合 `v<major>.<minor>.<patch>`、与版本文件一致，并且指向 `main` 历史中的提交。`Package Windows Installer` 工作流会自动运行前端与 Rust 测试、严格 clippy、release 构建，编译简体中文 Inno Setup 安装包，验证静默安装，再创建或更新 `CNB Bridge v1.0.3` GitHub Release。
+标签必须符合 `v<major>.<minor>.<patch>`、与版本文件一致，并且指向 `main` 历史中的提交。`Package Windows Installer` 工作流会自动运行前端与 Rust 测试、严格 clippy、release 构建，编译简体中文 Inno Setup 安装包，验证静默安装，再创建或更新 `CNB Bridge v1.0.4` GitHub Release。
 
 在 GitHub Actions 中手动运行 `Package Windows Installer` 只生成并保留 Actions Artifact，不创建 GitHub Release，适合发布前预览安装包。
 
